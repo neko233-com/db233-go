@@ -1297,18 +1297,18 @@ func (j *LocalWriteJournal) readAllEntriesLocked() ([]*JournalEntry, error) {
 		}
 		switch record.Kind {
 		case journalLogKindUpsert:
-			if previous, duplicate := seenUpsertIDs[record.Entry.ID]; duplicate {
-				key, stillActive := loaded.keyByEntryID[record.Entry.ID]
-				if !stillActive || loaded.pendingCache[key] == nil || !isJournalRetryUpdate(previous, record.Entry) {
+			entry := record.Entry
+			if previous, duplicate := seenUpsertIDs[entry.ID]; duplicate {
+				if !journalDuplicateUpsertAllowed(loaded, previous, entry) {
 					corruptErr = errors.New("WAL 包含冲突的重复条目标识")
 					corruptComponent = "wal-duplicate-id"
 					break
 				}
 				collapsedRetryRecords++
 			}
-			seenUpsertIDs[record.Entry.ID] = record.Entry
-			record.Entry.LastError = sanitizePersistedErrorSummary(record.Entry.LastError)
-			applyUpsertToState(loaded, record.Entry)
+			seenUpsertIDs[entry.ID] = entry
+			entry.LastError = sanitizePersistedErrorSummary(entry.LastError)
+			applyUpsertToState(loaded, entry)
 		case journalLogKindDelete:
 			applyDeleteToState(loaded, record.EntryID)
 		}
@@ -1352,21 +1352,37 @@ func (j *LocalWriteJournal) readAllEntriesLocked() ([]*JournalEntry, error) {
 	if collapsedRetryRecords > 0 {
 		// 重试更新沿用条目 ID，同一 entry 会在 WAL 中留下多行；加载成功后压缩成单一状态行，
 		// 避免重复行长期滞留。压缩失败不影响本次可用性，下次加载仍可容忍重复。
-		pendingCount := len(j.pendingEntriesSnapshotLocked())
-		if err := j.rewriteEntriesLocked(j.pendingEntriesSnapshotLocked()); err != nil {
+		snapshot := j.pendingEntriesSnapshotLocked()
+		if err := j.rewriteEntriesLocked(snapshot); err != nil {
 			LogWarn("WAL 重复重试记录压缩失败，保留原文件继续运行: %v", err)
 		} else {
-			LogWarn("WAL 已折叠重复重试记录: duplicatedRecords=%d pendingEntries=%d", collapsedRetryRecords, pendingCount)
+			LogWarn("WAL 已折叠重复重试记录: duplicatedRecords=%d pendingEntries=%d", collapsedRetryRecords, len(snapshot))
 		}
 	}
 	return j.pendingEntriesSnapshotLocked(), nil
 }
 
+// journalDuplicateUpsertAllowed 判断同 ID 的又一次 upsert 是否可以安全折叠。
+// 只有仍处于待回放状态、且载荷与身份完全一致的纯重试才算重复；其余都按
+// 冲突处理，交由上层隔离，避免旧快照复活或掩盖数据错误。
+func journalDuplicateUpsertAllowed(loaded *localWriteJournalState, previous, current *JournalEntry) bool {
+	if loaded == nil {
+		return false
+	}
+	key, stillActive := loaded.keyByEntryID[current.ID]
+	if !stillActive || loaded.pendingCache[key] == nil {
+		return false
+	}
+	return isJournalRetryUpdate(previous, current)
+}
+
+// isJournalRetryUpdate 比较两条同 ID 记录是否只差重试次数。
 // 重试状态更新沿用条目 ID；业务载荷或身份变化必须使用新 ID。
-// 只允许当前有效条目保持或递增重试次数，避免已删除或被覆盖的旧快照复活。
 func isJournalRetryUpdate(previous, current *JournalEntry) bool {
-	return previous != nil && current != nil && previous.ID == current.ID &&
-		previous.Operation == current.Operation && previous.TableName == current.TableName &&
+	if previous == nil || current == nil || previous.ID != current.ID {
+		return false
+	}
+	return previous.Operation == current.Operation && previous.TableName == current.TableName &&
 		previous.PrimaryKey == current.PrimaryKey && previous.EntityTypeName == current.EntityTypeName &&
 		bytes.Equal(previous.EntityJSON, current.EntityJSON) && previous.SQL == current.SQL &&
 		reflect.DeepEqual(previous.Params, current.Params) && previous.CreatedAt.Equal(current.CreatedAt) &&
