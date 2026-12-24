@@ -216,19 +216,28 @@ func TestSessionFlushDoesNotReenterDatabaseGenerationReadLock(t *testing.T) {
 		close(writerDone)
 		db.generationMu.Unlock()
 	}()
-	// 读租约正在持有，writer 不可能提前完成；给调度器一个
-	// 明确窗口让 RWMutex 发布 writer-pending 门。
-	time.Sleep(20 * time.Millisecond)
-	probeDone := make(chan struct{})
-	go func() {
-		db.generationMu.RLock()
-		close(probeDone)
-		db.generationMu.RUnlock()
-	}()
-	select {
-	case <-probeDone:
-		t.Fatal("generation writer was not queued before releasing flush")
-	case <-time.After(20 * time.Millisecond):
+	// 读租约正在持有，writer 不可能提前完成；轮询探针直到 RWMutex
+	// 发布 writer-pending 门，避免固定睡眠在慢机器上误判。
+	var probeDone chan struct{}
+	queuedDeadline := time.Now().Add(2 * time.Second)
+probeWait:
+	for {
+		probe := make(chan struct{})
+		probeDone = probe
+		go func() {
+			db.generationMu.RLock()
+			close(probe)
+			db.generationMu.RUnlock()
+		}()
+		select {
+		case <-probe:
+			if time.Now().After(queuedDeadline) {
+				t.Fatal("generation writer was not queued before releasing flush")
+			}
+			time.Sleep(2 * time.Millisecond)
+		case <-time.After(10 * time.Millisecond):
+			break probeWait
+		}
 	}
 	wb.flushMu.Unlock()
 	select {
