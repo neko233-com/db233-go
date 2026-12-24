@@ -1226,6 +1226,8 @@ func (j *LocalWriteJournal) readAllEntriesLocked() ([]*JournalEntry, error) {
 	legacyFormat := false
 	versionedFormat := false
 	seenUpsertIDs := make(map[string]*JournalEntry)
+	// collapsedRetryRecords 统计被折叠的同 ID 重试更新行数；加载成功后据此压缩 WAL。
+	collapsedRetryRecords := 0
 	tornTail := false
 	var corruptErr error
 	corruptComponent := "wal-corrupt"
@@ -1302,6 +1304,7 @@ func (j *LocalWriteJournal) readAllEntriesLocked() ([]*JournalEntry, error) {
 					corruptComponent = "wal-duplicate-id"
 					break
 				}
+				collapsedRetryRecords++
 			}
 			seenUpsertIDs[record.Entry.ID] = record.Entry
 			record.Entry.LastError = sanitizePersistedErrorSummary(record.Entry.LastError)
@@ -1345,6 +1348,16 @@ func (j *LocalWriteJournal) readAllEntriesLocked() ([]*JournalEntry, error) {
 		}
 		loaded.logRecords = 0
 		loaded.logBytes = 0
+	}
+	if collapsedRetryRecords > 0 {
+		// 重试更新沿用条目 ID，同一 entry 会在 WAL 中留下多行；加载成功后压缩成单一状态行，
+		// 避免重复行长期滞留。压缩失败不影响本次可用性，下次加载仍可容忍重复。
+		pendingCount := len(j.pendingEntriesSnapshotLocked())
+		if err := j.rewriteEntriesLocked(j.pendingEntriesSnapshotLocked()); err != nil {
+			LogWarn("WAL 重复重试记录压缩失败，保留原文件继续运行: %v", err)
+		} else {
+			LogWarn("WAL 已折叠重复重试记录: duplicatedRecords=%d pendingEntries=%d", collapsedRetryRecords, pendingCount)
+		}
 	}
 	return j.pendingEntriesSnapshotLocked(), nil
 }

@@ -258,6 +258,110 @@ func TestLocalWriteJournalToleratesOnlyTornTail(t *testing.T) {
 	})
 }
 
+// appendWALRawLines 把原始行追加到 WAL，用于构造重启时可能出现的脏文件形态。
+func appendWALRawLines(tb testing.TB, path string, lines ...[]byte) {
+	tb.Helper()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, recoveryFileMode)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	for _, line := range lines {
+		if err := writeAll(f, line); err != nil {
+			tb.Fatal(closeFileWithError(f, err))
+		}
+	}
+	if err := f.Sync(); err != nil {
+		tb.Fatal(closeFileWithError(f, err))
+	}
+	if err := f.Close(); err != nil {
+		tb.Fatal(err)
+	}
+}
+
+// TestLocalWriteJournalFoldsRetryDuplicateLines 覆盖重启时同一 entry 的重复记录：
+// 重试更新沿用条目 ID，WAL 会出现同 ID 多行；相同载荷必须折叠后继续加载，
+// 载荷冲突仍按损坏隔离。该形态曾导致线上重启直接 fail-closed 卡启动。
+func TestLocalWriteJournalFoldsRetryDuplicateLines(t *testing.T) {
+	t.Run("identical retry lines keep single pending entry", func(t *testing.T) {
+		dir := t.TempDir()
+		journal := newWALArchitectureJournal(t, dir)
+		if _, err := journal.AppendEntities("SaveBatchUpsert", walArchitectureBatch(1, 1)[:1]); err != nil {
+			t.Fatal(err)
+		}
+		if err := journal.StopStrict(); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "pending.ndjson")
+		line, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Count(line, []byte{'\n'}) != 1 {
+			t.Fatalf("准备数据应只有一行: %q", line)
+		}
+		appendWALRawLines(t, path, line)
+
+		reopened := newWALArchitectureJournal(t, dir)
+		count, err := reopened.PendingCount()
+		if err != nil {
+			t.Fatalf("重复重试记录不应阻断加载: %v", err)
+		}
+		if count != 1 {
+			t.Fatalf("pending=%d want=1", count)
+		}
+		if entries, err := os.ReadDir(filepath.Join(dir, "quarantine")); err == nil && len(entries) != 0 {
+			t.Fatalf("重复重试记录不应被隔离: %d", len(entries))
+		}
+		rewritten, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Count(rewritten, []byte{'\n'}) != 1 {
+			t.Fatalf("重复行应在加载后折叠: %q", rewritten)
+		}
+	})
+
+	t.Run("conflicting duplicate id stays blocked", func(t *testing.T) {
+		dir := t.TempDir()
+		journal := newWALArchitectureJournal(t, dir)
+		if _, err := journal.AppendEntities("SaveBatchUpsert", walArchitectureBatch(1, 1)[:1]); err != nil {
+			t.Fatal(err)
+		}
+		if err := journal.StopStrict(); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "pending.ndjson")
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacy, record, _, err := decodeJournalLogLine(bytes.TrimSpace(raw))
+		if err != nil || legacy || record.Entry == nil {
+			t.Fatalf("解析准备数据失败 legacy=%t err=%v", legacy, err)
+		}
+		conflict := *record.Entry
+		conflict.EntityJSON = []byte(`{"playerId":"player-00000","revision":9,"payload":"other"}`)
+		if conflict.EntityJSON == nil || bytes.Equal(conflict.EntityJSON, record.Entry.EntityJSON) {
+			t.Fatal("构造冲突载荷失败")
+		}
+		conflictLine, err := encodeJournalLogRecord(journalLogRecord{
+			FormatVersion:      journalLogFormatVersion,
+			Kind:               journalLogKindUpsert,
+			DatabaseGeneration: record.DatabaseGeneration,
+			Entry:              &conflict,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		appendWALRawLines(t, path, conflictLine)
+
+		reopened := newWALArchitectureJournal(t, dir)
+		if _, err := reopened.PendingCount(); !errors.Is(err, ErrDatabaseGenerationBlocked) {
+			t.Fatalf("冲突载荷应保持 fail-closed: %v", err)
+		}
+	})
+}
+
 func TestLocalWriteJournalConditionalTombstoneCrashSemantics(t *testing.T) {
 	t.Run("torn tombstone preserves entry", func(t *testing.T) {
 		dir := t.TempDir()
