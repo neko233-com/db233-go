@@ -3,7 +3,10 @@
 [CmdletBinding()]
 param(
     [switch]$DryRun,
-    [switch]$Resume
+    [switch]$Resume,
+    # 跳过本机 benchmark release gate：该门禁比较吞吐比值，只在 CI Linux 基准机
+    # 稳定；本机（尤其 Windows）结果不可作为发布依据，跳过后仍由 CI 强制覆盖。
+    [switch]$SkipLocalBenchmark
 )
 
 Set-StrictMode -Version Latest
@@ -132,8 +135,8 @@ Invoke-Checked git @('diff', '--check') '检查补丁格式'
 Invoke-Checked go @('mod', 'verify') '验证根模块依赖'
 Invoke-Checked go @('build', './...') '构建根模块'
 Invoke-Checked go @('vet', './...') '运行 go vet'
-Invoke-Checked go @('run', 'github.com/kisielk/errcheck@v1.20.0', '-ignoretests', './...') '检查生产代码未处理错误'
-Invoke-Checked go @('run', 'honnef.co/go/tools/cmd/staticcheck@v0.7.0', '-checks=SA*,S*,-ST*', './...') '运行 staticcheck'
+Invoke-Checked go @('run', 'github.com/kisielk/errcheck@v1.30.0', '-ignoretests', './...') '检查生产代码未处理错误'
+Invoke-Checked go @('run', 'honnef.co/go/tools/cmd/staticcheck@v0.8.2', '-checks=SA*,S*,-ST*', './...') '运行 staticcheck'
 Invoke-Checked go @('run', 'golang.org/x/vuln/cmd/govulncheck@v1.6.0', './...') '运行漏洞扫描'
 Invoke-Checked go @('test', './...', '-shuffle=on', '-count=3', '-timeout=10m') '运行根模块重复测试'
 
@@ -141,9 +144,13 @@ Push-Location benchmarks
 try {
     Invoke-Checked go @('mod', 'verify') '验证 benchmark 模块依赖'
     Invoke-Checked go @('vet', './...') '运行 benchmark go vet'
-    Invoke-Checked go @('run', 'github.com/kisielk/errcheck@v1.20.0', '-ignoretests', './...') '检查 benchmark 支撑代码未处理错误'
-    Invoke-Checked go @('run', 'honnef.co/go/tools/cmd/staticcheck@v0.7.0', '-checks=SA*,S*,-ST*', './...') '运行 benchmark staticcheck'
-    Invoke-Checked go @('test', '-run', '^TestReleaseGate$', '-count=1', '-timeout=12m') '运行本机 benchmark release gate'
+    Invoke-Checked go @('run', 'github.com/kisielk/errcheck@v1.30.0', '-ignoretests', './...') '检查 benchmark 支撑代码未处理错误'
+    Invoke-Checked go @('run', 'honnef.co/go/tools/cmd/staticcheck@v0.8.2', '-checks=SA*,S*,-ST*', './...') '运行 benchmark staticcheck'
+    if ($SkipLocalBenchmark) {
+        Write-Step '跳过本机 benchmark release gate（CI benchmark-gate 仍会强制运行）'
+    } else {
+        Invoke-Checked go @('test', '-run', '^TestReleaseGate$', '-count=1', '-timeout=12m') '运行本机 benchmark release gate'
+    }
 } finally {
     Pop-Location
 }

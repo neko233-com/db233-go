@@ -2,6 +2,14 @@
 
 All notable changes to **db233-go** are documented here.
 
+## [v1.2.11] - 2026-12-24
+
+**工具链升到 Go 1.27.5** — 标准库 `crypto/x509`、`crypto/tls`、`encoding/json` 的已知漏洞都在 1.27 修复；`go.mod` 与 `benchmarks/go.mod` 同步，CI 与本地发布脚本改用 `errcheck v1.30.0` / `staticcheck v0.8.2`，旧版工具无法解析 1.27 导出数据。
+
+**发布脚本** — 新增 `-SkipLocalBenchmark`：刷盘对比门禁比的是本机吞吐比值，只在 CI Linux 基准机稳定，本机（尤其 Windows）结果不作为发布依据，跳过后仍由 CI benchmark-gate 强制覆盖。
+
+**WAL 折叠路径整理** — 重复重试判定抽成 `journalDuplicateUpsertAllowed`，语义集中在"仍待回放 + 载荷身份一致"两点；压缩阶段只取一次待回放快照。行为与 v1.2.10 一致，可维护性更好。
+
 ## [v1.2.10] - 2026-12-24
 
 **WAL 重复重试记录折叠** — 重试更新沿用条目 ID，同一 entry 会在 `pending.ndjson` 留下同 ID 多行；加载时对"同 ID + 同载荷"的重复行折叠为单一状态行并在加载后压缩 WAL，不再判为损坏隔离并阻断启动。载荷或身份冲突仍按 `wal-duplicate-id` 隔离 fail-closed。修复线上重启因该形态直接卡启动的问题。
